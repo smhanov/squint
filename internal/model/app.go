@@ -175,12 +175,19 @@ type App struct {
 	// WorktreeSnapshot taken under the viewer options in force at load
 	// time (wtOptsFP); a poll whose fingerprint disagrees with wtFP is a
 	// change worth a guarded reload.
-	wtEntries   []git.WtEntry
-	wtContent   git.WtSectionSet
-	wtFP        string
-	wtOptsFP    string
-	wtLoading   bool
-	wtLoaded    bool
+	wtEntries []git.WtEntry
+	wtContent git.WtSectionSet
+	wtFP      string
+	wtOptsFP  string
+	wtLoading bool
+	wtLoaded  bool
+	// wtLoadGen, wtLoadSel, and wtLoadOpts identify the snapshot read in
+	// flight — the generation, selection, and options fingerprint it was
+	// taken under — so wtInFlight can tell a read that still describes
+	// the current state from one a refresh or option change has staled.
+	wtLoadGen   int
+	wtLoadSel   rowKind
+	wtLoadOpts  string
 	wtPollArmed bool
 
 	// Detail pane state (message + diff).
@@ -262,16 +269,17 @@ func New(cfg Config) App {
 	return a
 }
 
-// Init starts the commit-list and status loads, arms the periodic
-// worktree change check, and starts the watcher drain when watching is
-// on. The 30-second re-render tick and the spinner animation arm on the
-// first window-size message.
+// Init starts the commit-list and status loads, issues the first
+// worktree change check immediately and re-arms it on the interval
+// afterwards, and starts the watcher drain when watching is on. The
+// 30-second re-render tick and the spinner animation arm on the first
+// window-size message.
 func (a App) Init() tea.Cmd {
 	if a.repo == nil {
 		return nil
 	}
 	cmds := []tea.Cmd{a.loadCommitsCmd(), a.loadStatusCmd()}
-	if p := a.armWorktreePoll(); p != nil {
+	if p := a.kickWorktreePoll(); p != nil {
 		cmds = append(cmds, p)
 	}
 	if a.watcher != nil {
@@ -583,9 +591,10 @@ func (a App) refresh() (tea.Model, tea.Cmd) {
 	cmds := []tea.Cmd{a.loadCommitsCmd(), a.loadStatusCmd()}
 	switch a.selKind {
 	case rowWorktree:
-		if !a.wtLoading {
-			cmds = append(cmds, a.loadWorktreeCmd(), a.spinKick())
-		}
+		// The generation bump above staled any read already in flight
+		// (worktreeSnapshot drops it on landing), so r issues its own
+		// read rather than waiting on one that can no longer land.
+		cmds = append(cmds, a.loadWorktreeCmd(), a.spinKick())
 	case rowCommit:
 		if a.needsFanout() {
 			if f := a.startFanout(); f != nil {
@@ -659,7 +668,14 @@ func (a *App) startFanout() tea.Cmd {
 		return tea.Batch(a.loadFilesCmd(commit), a.loadDiffCmd(commit), a.spinKick())
 	case rowWorktree:
 		// The panes were re-pointed by selectWorktree; the snapshot
-		// read itself is the fan-out.
+		// read itself is the fan-out. A read of the current state
+		// already in flight is that fan-out: a second one would race
+		// it, and the older read landing last could pair stale content
+		// with a fresh fingerprint. A read a refresh has staled does
+		// not count, so its replacement still goes out.
+		if a.wtInFlight() {
+			return nil
+		}
 		return tea.Batch(a.loadWorktreeCmd(), a.spinKick())
 	}
 	return nil

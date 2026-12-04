@@ -278,7 +278,9 @@ Small LRU caches, keyed and cleared on refresh generation bump: commit diff
 - The worktree is checked independently of the metadata watcher — worktree
   files live outside `.git`, so a successful fsnotify watch on `.git`
   proves nothing about them. A 2s **single-flight** timer issues one
-  lightweight check: one status read plus a change fingerprint. The
+  lightweight check: one status read plus a change fingerprint, with the
+  first check issued immediately at startup alongside the commit-list
+  load and the timer arming every check after it. The
   fingerprint covers the raw status output, the content of paths whose
   worktree side is dirty (bounded reads), and the stat of untracked
   paths, so an in-place edit of an already-dirty file — same size, even

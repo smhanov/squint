@@ -269,11 +269,25 @@ func (a *App) loadWorktreeCmd() tea.Cmd {
 	sel := a.selKind
 	optFP := a.optsFingerprint()
 	a.wtLoading = true
+	a.wtLoadGen, a.wtLoadSel, a.wtLoadOpts = gen, sel, optFP
 	return func() tea.Msg {
 		ctx := context.Background()
 		entries, set, fp, err := git.WorktreeSnapshot(ctx, repo, opts, paths)
 		return worktreeSnapshotMsg{gen: gen, sel: sel, opts: optFP, entries: entries, set: set, fp: fp, err: err}
 	}
+}
+
+// wtInFlight reports whether a snapshot read of the current state is
+// already on its way: taken under the generation, selection, and options
+// in force now, so worktreeSnapshot will accept it when it lands. That
+// read is the synthetic row's fan-out; a second one would race it, and
+// the older read landing last could pair stale content with a fresh
+// fingerprint. A read taken under a generation, selection, or options
+// that have since moved is already stale — it drops on landing — and
+// does not count, so whatever staled it must still issue its own read.
+func (a *App) wtInFlight() bool {
+	return a.wtLoading && a.wtLoadGen == a.gen &&
+		a.wtLoadSel == a.selKind && a.wtLoadOpts == a.optsFingerprint()
 }
 
 // armWorktreePoll arms the next single-flight change check: after the
@@ -294,6 +308,26 @@ func (a *App) armWorktreePoll() tea.Cmd {
 		entries, fp, err := git.WorktreePoll(ctx, repo, paths)
 		return worktreePollMsg{seq: seq, entries: entries, fp: fp, err: err}
 	})
+}
+
+// kickWorktreePoll issues the first change check immediately instead of
+// waiting for the interval, so an initially dirty worktree selects the
+// synthetic row on the first painted frame. It shares the poll's
+// single-flight flag, generation stamp, and message shape; Init uses it
+// once, and every later check re-arms through armWorktreePoll.
+func (a *App) kickWorktreePoll() tea.Cmd {
+	if a.repo == nil || a.wtPollArmed {
+		return nil
+	}
+	a.wtPollArmed = true
+	repo := a.repo
+	paths := a.cfg.Paths
+	seq := a.globalSeq
+	return func() tea.Msg {
+		ctx := context.Background()
+		entries, fp, err := git.WorktreePoll(ctx, repo, paths)
+		return worktreePollMsg{seq: seq, entries: entries, fp: fp, err: err}
+	}
 }
 
 // spinKick re-arms the spinner animation chain. The chain stops itself as
