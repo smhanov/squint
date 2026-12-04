@@ -84,6 +84,72 @@ func TestWorktreeRowListLandingAdoptsInFlightRead(t *testing.T) {
 	}
 }
 
+// TestWorktreeRowLoadingPlaceholders pins the pending projection: while
+// the row's first snapshot is still on its way, every file section says
+// it is loading instead of claiming its patch is missing; once the read
+// lands, the notes give way to the real sections.
+func TestWorktreeRowLoadingPlaceholders(t *testing.T) {
+	h := unstartedDirtyHarness(t)
+
+	// The commit list is read but its message held back, so the check
+	// lands first and the row's snapshot read is held mid-flight.
+	listMsg := h.app.loadCommitsCmd()()
+	entries, fp, err := git.WorktreePoll(t.Context(), h.repo, h.app.cfg.Paths)
+	if err != nil {
+		t.Fatalf("WorktreePoll: %v", err)
+	}
+	held := h.sendNoExec(worktreePollMsg{seq: h.app.globalSeq, entries: entries, fp: fp})
+	if h.app.selKind != rowWorktree || !h.app.wtLoading || h.app.wtLoaded {
+		t.Fatalf("after the first check: sel=%v loading=%v loaded=%v, want row selected with its read in flight",
+			h.app.selKind, h.app.wtLoading, h.app.wtLoaded)
+	}
+
+	// Every projected section is pending, so every file note says so.
+	if len(h.app.detail.wt) == 0 {
+		t.Fatal("pending row projected no file sections")
+	}
+	for _, sec := range h.app.detail.wt {
+		for _, f := range sec.files {
+			if f.fd.Note != "loading…" {
+				t.Errorf("%s: pending note = %q, want loading…", f.key.path, f.fd.Note)
+			}
+		}
+	}
+	text := h.detailText()
+	if !strings.Contains(text, "loading…") {
+		t.Error("pending detail pane has no loading… note")
+	}
+	for _, settled := range []string{
+		"no staged patch available",
+		"no unstaged patch available",
+		"no untracked content available",
+	} {
+		if strings.Contains(text, settled) {
+			t.Errorf("pending detail pane claims %q", settled)
+		}
+	}
+
+	// The held list landing adopts that read rather than replacing it.
+	h.exec(h.sendNoExec(listMsg))
+
+	// The snapshot lands: every section carries real content, no note.
+	h.exec(held)
+	if h.app.wtLoading || !h.app.wtLoaded {
+		t.Fatalf("after the read landed: loading=%v loaded=%v", h.app.wtLoading, h.app.wtLoaded)
+	}
+	for _, sec := range h.app.detail.wt {
+		for _, f := range sec.files {
+			if f.fd.Note != "" {
+				t.Errorf("%s: settled note = %q, want content", f.key.path, f.fd.Note)
+			}
+		}
+	}
+	text = h.detailText()
+	if !strings.Contains(text, "Uncommitted changes") || !strings.Contains(text, "untracked note") {
+		t.Error("settled detail pane does not show the worktree content")
+	}
+}
+
 // TestWorktreeRowRefreshDuringInFlightRead covers r pressed while a
 // poll-scheduled reload is still in flight. The refresh's generation bump
 // stales that read, so it can never land; r must issue its own read rather

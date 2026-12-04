@@ -134,6 +134,12 @@ func (a *App) applyWorktreeDetail() {
 // unmerged entry shows the worktree-side conflict diff when git offers
 // one, otherwise the placeholder that says the conflict is unresolved;
 // untracked entries match on path alone.
+//
+// While the snapshot is pending — the first load, or a reload in flight —
+// an entry with no section yet gets a "loading…" note instead of the
+// settled "no … available" placeholder, so it agrees with the pane's
+// "loading uncommitted changes…" line. The pending predicate is the same
+// one that line uses (detailStale for the row).
 func (a *App) wtDiffFor(cat git.WtCategory, e git.WtEntry) diff.FileDiff {
 	var set []diff.FileDiff
 	switch cat {
@@ -152,6 +158,14 @@ func (a *App) wtDiffFor(cat git.WtCategory, e git.WtEntry) diff.FileDiff {
 	switch cat {
 	case git.WtUnmerged:
 		return diff.FileDiff{Path: e.Path, Note: "Unmerged — resolve conflict to view staged changes"}
+	}
+	if !a.wtLoaded || a.wtLoading {
+		if cat == git.WtUntracked {
+			return diff.FileDiff{Path: e.Path, Note: "loading…"}
+		}
+		return diff.FileDiff{Path: e.Path, OldPath: e.Orig, Note: "loading…"}
+	}
+	switch cat {
 	case git.WtStaged:
 		return diff.FileDiff{Path: e.Path, OldPath: e.Orig, Note: "no staged patch available"}
 	case git.WtUnstaged:
