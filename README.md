@@ -19,7 +19,7 @@ The demo is generated from `demo/demo.tape` with
 ## Try it
 
 ```sh
-go run ./cmd/squint
+go run .
 ```
 
 Requires the `git` binary (≥ 2.20). No configuration files.
@@ -28,7 +28,7 @@ Requires the `git` binary (≥ 2.20). No configuration files.
 
 ```sh
 # go install from a tagged release
-go install github.com/smhanov/squint/cmd/squint@latest
+go install github.com/smhanov/squint@latest
 
 # Homebrew (macOS)
 brew install smhanov/tap/squint

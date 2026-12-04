@@ -155,7 +155,7 @@ Rules:
 
 ```
 squint/
-├── cmd/squint/main.go            # CLI parsing, tea.NewProgram bootstrap
+├── main.go                      # CLI parsing, tea.NewProgram bootstrap
 ├── internal/
 │   ├── git/                    # ALL shell-out code lives here
 │   │   ├── repo.go             # discovery, git-dir resolution, version probe
@@ -581,7 +581,7 @@ Every mouse action has a key equivalent (shown in help).
 ## 16. Milestones & acceptance criteria
 
 ### M0 — Scaffold (≈ 3 days)
-Repo layout, CI, lint, `cmd/squint` boots alt-screen, repo discovery, version
+Repo layout, CI, lint, the root `main.go` boots alt-screen, repo discovery, version
 probe, error/empty states.
 **AC:** `squint` in any dir shows repo-aware state or a clean error; CI green.
 

@@ -15,7 +15,7 @@ project_name: squint
 builds:
   - id: squint
     builder: go
-    main: ./cmd/squint
+    main: .
     binary: squint
     env:
       - CGO_ENABLED=0
