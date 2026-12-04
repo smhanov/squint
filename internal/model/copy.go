@@ -16,8 +16,17 @@ import (
 // first wins and the other is harmless.
 
 // copyHash queues the selected commit's hash for copying. Abbreviated by
-// default (y); full with Y.
-func (a App) copyHash(full bool) tea.Cmd {
+// default (y); full with Y. The synthetic worktree row has no hash of
+// its own — it explains itself in the status bar and writes nothing to
+// the clipboard.
+//
+// Pointer receiver: the hint must survive into the model the key press
+// belongs to.
+func (a *App) copyHash(full bool) tea.Cmd {
+	if a.selKind == rowWorktree {
+		a.hint = "no hash on the uncommitted row — it is not a commit"
+		return nil
+	}
 	if a.selectedHash == "" {
 		return nil
 	}

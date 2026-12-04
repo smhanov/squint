@@ -120,60 +120,89 @@ func segStyle(base lipgloss.Style, selected, bold bool) lipgloss.Style {
 	return base
 }
 
+// worktreeRow renders the synthetic "Uncommitted changes" row: a dirty
+// glyph, the bold title, and no hash, age, subject, or marker of any
+// kind — nothing is fabricated for it. When selected, the reverse
+// highlight spans the whole row exactly as a commit row's does.
+func (a App) worktreeRow(width int) string {
+	glyph := "●"
+	if a.cfg.ASCII {
+		glyph = "#"
+	}
+	plain := " Uncommitted changes"
+	if lipgloss.Width(glyph)+lipgloss.Width(plain) < width {
+		plain = padTo(plain, width-lipgloss.Width(glyph))
+	}
+	selected := a.selKind == rowWorktree
+	return segStyle(ui.StyleDirty, selected, true).Render(glyph) +
+		segStyle(lipgloss.NewStyle(), selected, true).Render(plain)
+}
+
 // rebuildCommitsLines renders every row and pins the cursor on screen.
+// The synthetic worktree row leads the list while it is visible; commit
+// rows render exactly as before, and the commit selection highlight only
+// applies while a commit is selected.
 func (a *App) rebuildCommitsLines() {
 	if !a.laidOut() {
 		return
 	}
-	if a.commitsLoading && len(a.commits) == 0 {
-		// First load: one spinner row instead of an empty pane.
-		a.commitsView.SetLines([]string{
-			ui.StyleFaint.Render(a.spinner.View() + " loading commits…"),
-		})
-		return
-	}
+	width := a.lay.leftW - 2
 	if a.commitsErr != "" {
 		// The error itself lives in the modal overlay (spec §5); the
 		// pane keeps a quiet placeholder so it is not simply blank.
 		a.commitsView.SetLines([]string{ui.StyleFaint.Render("unavailable — press r to retry")})
 		return
 	}
-	width := a.lay.leftW - 2
-	lines := make([]string, 0, len(a.commits))
+	lines := make([]string, 0, len(a.commits)+a.wtOffset())
+	if a.wtVisible() {
+		lines = append(lines, a.worktreeRow(width))
+	}
+	if a.commitsLoading && len(a.commits) == 0 {
+		// First load: one spinner row instead of an empty list.
+		lines = append(lines, ui.StyleFaint.Render(a.spinner.View()+" loading commits…"))
+		a.commitsView.SetLines(lines)
+		return
+	}
 	for i := range a.commits {
-		lines = append(lines, a.commitRow(&a.commits[i], i == a.cursor, width))
+		lines = append(lines, a.commitRow(&a.commits[i], a.selKind == rowCommit && i == a.cursor, width))
 	}
 	a.commitsView.SetLines(lines)
 	if len(lines) > 0 {
-		a.commitsView.EnsureVisible(a.cursor)
+		a.commitsView.EnsureVisible(a.virtualRow())
 	}
 }
 
-// commitsKey handles the commits pane keys (spec §10.2).
+// commitsKey handles the commits pane keys (spec §10.2). Movement
+// addresses virtual rows: the synthetic worktree row is row 0 while it
+// is visible, so the same keys step across it and clamp at its edges.
 func (a App) commitsKey(key string) (tea.Model, tea.Cmd) {
 	v := max(a.commitsView.Height(), 1)
 	switch key {
 	case "j", "down":
-		a.selectAt(a.cursor + 1)
+		a.selectVirtual(a.virtualRow() + 1)
 	case "k", "up":
-		a.selectAt(a.cursor - 1)
+		a.selectVirtual(a.virtualRow() - 1)
 	case "ctrl+d":
-		a.selectAt(a.cursor + v/2)
+		a.selectVirtual(a.virtualRow() + v/2)
 	case "ctrl+u":
-		a.selectAt(a.cursor - v/2)
+		a.selectVirtual(a.virtualRow() - v/2)
 	case "ctrl+f", "pgdn":
-		a.selectAt(a.cursor + v)
+		a.selectVirtual(a.virtualRow() + v)
 	case "ctrl+b", "pgup":
-		a.selectAt(a.cursor - v)
+		a.selectVirtual(a.virtualRow() - v)
 	case "g":
 		if a.pendingG {
-			a.selectAt(0)
+			// Top of the list: the synthetic row when it is visible,
+			// else the newest commit.
+			a.selectVirtual(0)
 		} else {
 			a.pendingG = true
 			return a, nil
 		}
 	case "G":
-		a.selectAt(len(a.commits) - 1)
+		// Bottom of the list: always the oldest commit — the synthetic
+		// row is a top entry, never the bottom.
+		a.selectVirtual(a.wtOffset() + len(a.commits) - 1)
 	case "enter":
 		a.setFocus(focusDetail)
 		return a, nil
@@ -193,8 +222,14 @@ func (a App) commitsKey(key string) (tea.Model, tea.Cmd) {
 
 // toggleSince switches the detail pane between the selected commit's own
 // diff and the cumulative base..HEAD range. The root commit has no
-// parent to diff against, so it explains itself in the status bar.
+// parent to diff against, so it explains itself in the status bar. The
+// synthetic row has no commit to compare from: it explains itself too
+// and issues no git command.
 func (a *App) toggleSince() (tea.Model, tea.Cmd) {
+	if a.selKind != rowCommit {
+		a.hint = "since-diff compares a commit to HEAD — select a real commit"
+		return *a, nil
+	}
 	if a.repo == nil || a.selectedHash == "" || a.cursor >= len(a.commits) {
 		return *a, nil
 	}
@@ -219,8 +254,13 @@ func (a *App) toggleSince() (tea.Model, tea.Cmd) {
 
 // toggleFirstParent flips a merge commit between the combined diff and
 // the first-parent diff, re-fetching files and diff (FR-9). Non-merges
-// have nothing to toggle.
+// have nothing to toggle; the synthetic row is not a commit at all, so
+// it explains itself in the status bar.
 func (a *App) toggleFirstParent() (tea.Model, tea.Cmd) {
+	if a.selKind != rowCommit {
+		a.hint = "first-parent applies to merge commits, not the working tree"
+		return *a, nil
+	}
 	if a.repo == nil || a.selectedHash == "" || a.cursor >= len(a.commits) {
 		return *a, nil
 	}

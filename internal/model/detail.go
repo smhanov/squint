@@ -53,9 +53,11 @@ func (w wrapMode) String() string {
 }
 
 // fileSpan is the range of rendered content rows one file occupies. The
-// first row is the file rule line.
+// first row is the file rule line. The key is the composite files-pane
+// identity, so a path that appears in more than one worktree category
+// records one span per occurrence.
 type fileSpan struct {
-	path       string
+	key        fileKey
 	start, end int
 }
 
@@ -93,6 +95,11 @@ type detailPane struct {
 
 	since sinceView
 
+	// wt holds the synthetic row's category groups when it is
+	// selected; the commit header and diff fields are cached but
+	// hidden behind it while so.
+	wt []wtSection
+
 	view     ui.Scroller
 	spans    []fileSpan
 	hunkRows []int // content rows of hunk headers, in order
@@ -110,10 +117,11 @@ func newDetailPane() detailPane {
 }
 
 // dropContent clears rendered diff content that belongs to a different
-// commit than the one now selected.
+// commit than the one now selected, and any worktree groups it replaced.
 func (d *detailPane) dropContent() {
 	d.hash = ""
 	d.diffs = nil
+	d.wt = nil
 	d.spans = nil
 	d.hunkRows = nil
 	d.row = 0
@@ -132,6 +140,7 @@ func (d *detailPane) reset() {
 	d.diffs = nil
 	d.err = ""
 	d.dirtyOpts = false
+	d.wt = nil
 	d.spans = nil
 	d.hunkRows = nil
 	d.row = 0
@@ -195,11 +204,13 @@ func (d *detailPane) scrollBy(n int) {
 	d.row = d.view.Offset()
 }
 
-// scrollToFile scrolls the pane so the named file's first hunk area is at
-// the top (FR-4).
-func (d *detailPane) scrollToFile(path string) {
+// scrollToFile scrolls the pane so the keyed file's first hunk area is at
+// the top (FR-4). The key is the composite files-pane identity: a path
+// that occurs in more than one worktree category resolves to the span of
+// the occurrence named by the key.
+func (d *detailPane) scrollToFile(key fileKey) {
 	for _, s := range d.spans {
-		if s.path == path {
+		if s.key == key {
 			d.jumpTo(s.start)
 			return
 		}
@@ -259,6 +270,9 @@ type detailEnv struct {
 	ascii   bool
 	spinner string
 	loading bool
+	// wt selects the synthetic row's view: the category groups of the
+	// current worktree state instead of a commit's message and diff.
+	wt bool
 }
 
 // rebuild renders the whole detail content: header block (or the
@@ -268,6 +282,12 @@ func (d *detailPane) rebuild(env detailEnv) {
 	d.spans = nil
 	d.hunkRows = nil
 	b := &lineBuilder{width: env.width, wrap: d.wrap, scrollX: d.scrollX}
+
+	if env.wt {
+		d.rebuildWorktree(b, env)
+		d.view.SetLines(b.lines)
+		return
+	}
 
 	if d.commit.Hash == "" {
 		b.add(ui.StyleFaint.Render("(select a commit)"))
@@ -330,39 +350,95 @@ func (d *detailPane) sinceBanner() string {
 	return fmt.Sprintf("since %s (%s)", abbr, count)
 }
 
+// rebuildWorktree renders the synthetic row's view: the title, the
+// loading or error state, and one labelled group per category that has
+// files. There is no commit header — the row carries no SHA, author,
+// timestamp, or parent of its own.
+func (d *detailPane) rebuildWorktree(b *lineBuilder, env detailEnv) {
+	b.add(ui.StyleBold.Render("Uncommitted changes"))
+	b.add(ui.StyleFaint.Render("working tree · current state"))
+	b.add("")
+	switch {
+	case d.err != "":
+		b.add(ui.StyleDel.Render("git error: " + d.err))
+	case env.loading:
+		b.add(ui.StyleFaint.Render(env.spinner + " loading uncommitted changes…"))
+	}
+	spent := 0
+	rendered := false
+	for i := range d.wt {
+		sec := &d.wt[i]
+		if len(sec.files) == 0 {
+			continue
+		}
+		if rendered {
+			b.add("")
+		}
+		rendered = true
+		b.add(wtSectionHeader(sec.cat, len(sec.files), env.width, env.ascii))
+		for j := range sec.files {
+			f := &sec.files[j]
+			d.renderFile(b, env, f.key, f.fd, &spent)
+		}
+	}
+}
+
+// wtSectionHeader renders a category group header in the file-rule
+// style, counting the files the group holds.
+func wtSectionHeader(c git.WtCategory, n int, width int, ascii bool) string {
+	rule := "─"
+	if ascii {
+		rule = "-"
+	}
+	s := c.String()
+	head := rule + rule + " " + strings.ToUpper(s[:1]) + s[1:] +
+		fmt.Sprintf(" (%d) ", n)
+	fill := max(0, width-lipgloss.Width(head))
+	return ui.StyleFileRule.Render(head + strings.Repeat(rule, fill))
+}
+
 // renderFiles renders one rule-delimited section per file, in the
-// current viewer mode. spent budgets the syntax-highlighting work of
-// this pass.
+// current viewer mode; commit sections key on the path alone.
 func (d *detailPane) renderFiles(b *lineBuilder, env detailEnv, files []diff.FileDiff) {
 	spent := 0
-	for _, fd := range files {
-		start := len(b.lines)
-		b.add(fileRule(fd, env.width, env.ascii))
-		if fd.Binary {
-			note := "[binary]"
-			if fd.Size > 0 {
-				note = "[binary · " + humanSize(fd.Size) + "]"
-			}
-			b.add(ui.StyleFaint.Render(note))
-		}
-		if fd.Truncated {
-			b.add(ui.StyleDel.Render("[diff truncated]"))
-		}
-		for _, h := range fd.Hunks {
-			d.hunkRows = append(d.hunkRows, len(b.lines))
-			b.add(ui.StyleFaint.Render(h.Header))
-			if d.sideBySide && len(h.Parents) <= 1 {
-				d.renderHunkSideBySide(b, env, fd.Path, h, &spent)
-			} else {
-				// Combined merge hunks have no old/new pairing (the
-				// columns describe parents, not sides); render unified.
-				for _, l := range h.Lines {
-					b.add(d.unifiedLine(&l, fd.Path, &spent))
-				}
-			}
-		}
-		d.spans = append(d.spans, fileSpan{path: fd.Path, start: start, end: len(b.lines) - 1})
+	for i := range files {
+		d.renderFile(b, env, fileKey{path: files[i].Path}, files[i], &spent)
 	}
+}
+
+// renderFile renders one rule-delimited file section under its composite
+// key and records its span for file jumps. spent budgets the
+// syntax-highlighting work of the enclosing render pass.
+func (d *detailPane) renderFile(b *lineBuilder, env detailEnv, key fileKey, fd diff.FileDiff, spent *int) {
+	start := len(b.lines)
+	b.add(fileRule(fd, env.width, env.ascii))
+	if fd.Note != "" {
+		b.add(ui.StyleFaint.Render(fd.Note))
+	}
+	if fd.Binary {
+		note := "[binary]"
+		if fd.Size > 0 {
+			note = "[binary · " + humanSize(fd.Size) + "]"
+		}
+		b.add(ui.StyleFaint.Render(note))
+	}
+	if fd.Truncated {
+		b.add(ui.StyleDel.Render("[diff truncated]"))
+	}
+	for _, h := range fd.Hunks {
+		d.hunkRows = append(d.hunkRows, len(b.lines))
+		b.add(ui.StyleFaint.Render(h.Header))
+		if d.sideBySide && len(h.Parents) <= 1 {
+			d.renderHunkSideBySide(b, env, fd.Path, h, spent)
+		} else {
+			// Combined merge hunks have no old/new pairing (the
+			// columns describe parents, not sides); render unified.
+			for _, l := range h.Lines {
+				b.add(d.unifiedLine(&l, fd.Path, spent))
+			}
+		}
+	}
+	d.spans = append(d.spans, fileSpan{key: key, start: start, end: len(b.lines) - 1})
 }
 
 // renderHunkSideBySide renders a hunk as aligned old|new columns (FR-6).
@@ -665,14 +741,26 @@ func (a App) detailKey(key string) (tea.Model, tea.Cmd) {
 	return a, nil
 }
 
-// refetchDetail re-runs the content load for the selected commit in the
-// current mode (commit diff or since-diff) under the current viewer
-// options. dirtyOpts keeps the status spinner honest even if this load
-// is later dropped as stale by a refresh.
+// refetchDetail re-runs the content load for the current selection under
+// the current viewer options: the worktree snapshot when the synthetic
+// row is selected (the options change both tracked categories and the
+// untracked rendering consistently), otherwise the commit's diff in its
+// current mode (commit diff or since-diff). dirtyOpts keeps the status
+// spinner honest even if the load is later dropped as stale by a
+// refresh.
 //
 // Pointer receiver: the dirty flag and the re-rendered content must
 // survive into the model the returned command belongs to.
 func (a *App) refetchDetail() tea.Cmd {
+	if a.selKind == rowWorktree {
+		if a.repo == nil {
+			return nil
+		}
+		a.gen++
+		a.detail.dirtyOpts = true
+		a.rebuildDetailLines()
+		return tea.Batch(a.loadWorktreeCmd(), a.spinKick())
+	}
 	if a.repo == nil || a.selectedHash == "" || a.cursor >= len(a.commits) {
 		return nil
 	}
@@ -702,13 +790,14 @@ func (a *App) detailJumpFile(delta int) {
 		return
 	}
 	a.detail.jumpTo(s.start)
-	a.syncFileCursorByPath(s.path)
+	a.syncFileByKey(s.key)
 }
 
-// syncFileCursorByPath moves the files-pane cursor to the named file.
-func (a *App) syncFileCursorByPath(path string) {
+// syncFileByKey moves the files-pane cursor to the row with the named
+// composite key.
+func (a *App) syncFileByKey(key fileKey) {
 	for i := range a.files {
-		if a.files[i].Path == path {
+		if a.files[i].key == key {
 			if i != a.fileCursor {
 				a.fileCursor = i
 				a.rebuildFilesLines()
@@ -734,5 +823,6 @@ func (a *App) rebuildDetailLines() {
 		ascii:   a.cfg.ASCII,
 		spinner: a.spinner.View(),
 		loading: a.detailStale(),
+		wt:      a.selKind == rowWorktree,
 	})
 }

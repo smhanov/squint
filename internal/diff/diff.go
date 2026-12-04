@@ -89,6 +89,11 @@ type FileDiff struct {
 	// Size is the blob size in bytes for binary files when known
 	// (enriched from the tree); 0 when unknown. Text files don't carry it.
 	Size int64
+	// Note is an explanatory line rendered under the file rule: a
+	// placeholder when no usable diff exists (unmerged path, vanished or
+	// unreadable untracked file), a symlink target, or a content
+	// truncation marker.
+	Note string
 	// Truncated is set on the file that lost text to MaxDiffBytes.
 	Truncated bool
 	Hunks     []Hunk

@@ -157,10 +157,16 @@ func TestSelectedCommitRowHighlight(t *testing.T) {
 	}
 }
 
+// commitRowFile wraps a file entry in a files-pane row carrying the
+// commit view's key (path only, no category).
+func commitRowFile(e git.FileEntry) filesRow {
+	return filesRow{key: fileKey{path: e.Path}, entry: e}
+}
+
 // Selected file rows: the same full-width highlight, with the status
 // letter still colored inside it.
 func TestSelectedFileRowHighlight(t *testing.T) {
-	row := fileRow(git.FileEntry{Status: 'M', Path: "x.go"}, true, 40, false)
+	row := fileRow(commitRowFile(git.FileEntry{Status: 'M', Path: "x.go"}), true, 40, false)
 	assertFullHighlight(t, "selected file row", row, 40, false)
 	if !strings.Contains(row, "\x1b[7;33mM\x1b[m\x1b[7m x.go") {
 		t.Errorf("selected file row %q: letter span and text span are not adjacent reverse regions", row)
@@ -169,7 +175,7 @@ func TestSelectedFileRowHighlight(t *testing.T) {
 		t.Errorf("selected file row %q: trailing padding is not inside the highlight", row)
 	}
 
-	ren := git.FileEntry{Status: 'R', Orig: "src/old.go", Path: "src/new.go"}
+	ren := commitRowFile(git.FileEntry{Status: 'R', Orig: "src/old.go", Path: "src/new.go"})
 	row = fileRow(ren, true, 60, false)
 	assertFullHighlight(t, "selected rename row", row, 60, false)
 	if !strings.Contains(row, "\x1b[7;34mR\x1b[m\x1b[7m src/old.go → src/new.go") {
@@ -212,7 +218,7 @@ func TestUnselectedRowBytesPinned(t *testing.T) {
 	}
 
 	want = "\x1b[33mM\x1b[m x.go"
-	if got := fileRow(git.FileEntry{Status: 'M', Path: "x.go"}, false, 40, false); got != want {
+	if got := fileRow(commitRowFile(git.FileEntry{Status: 'M', Path: "x.go"}), false, 40, false); got != want {
 		t.Errorf("unselected file row:\n got %q\nwant %q", got, want)
 	}
 }

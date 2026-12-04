@@ -149,7 +149,7 @@ func TestMouseClickSelectsFileAndScrollsDetail(t *testing.T) {
 	if h.app.fileCursor != 4 {
 		t.Fatalf("fileCursor after click = %d, want 4", h.app.fileCursor)
 	}
-	want := h.app.files[4].Path
+	want := h.app.files[4].entry.Path
 	span, ok := h.spanFor(want)
 	if !ok {
 		t.Fatalf("no span for %q", want)

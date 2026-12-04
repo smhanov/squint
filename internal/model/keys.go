@@ -79,6 +79,7 @@ func paneKeyRows(f paneFocus) []keyRow {
 			{"enter", "focus detail"},
 			{"d", "since-diff to HEAD"},
 			{"p", "merge first-parent diff"},
+			{"", "top row: uncommitted changes — staged, unstaged, untracked, unmerged"},
 		}
 	}
 }

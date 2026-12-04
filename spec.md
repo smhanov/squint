@@ -50,6 +50,10 @@ management, searching, blaming, push/pull — is out of scope (§2). squint is a
 ### Goals (v1.0)
 
 - List the most recent commits on the current branch (default last 50).
+- When the worktree is dirty, a synthetic **Uncommitted changes** row leads
+  the list: staged, unstaged, and untracked changes as labelled,
+  individually selectable file rows and diff sections, plus unresolved
+  merge paths; refreshed automatically as the tree changes.
 - Select a commit → see full message, metadata, changed-file list, and diff.
 - Select a file → diff scrolls to that file's first hunk.
 - Diff viewer: unified + side-by-side, syntax highlighting, intraline
@@ -71,7 +75,10 @@ management, searching, blaming, push/pull — is out of scope (§2). squint is a
 - Mark-and-diff or arbitrary A/B commit comparison (only the built-in
   "since selected commit" cumulative diff).
 - Config file, user themes, custom keybindings, command palette.
-- Working-tree (uncommitted) diff view.
+- A full working-tree workflow: no staging, unstaging, committing,
+  conflict resolution, or partial-hunk editing from the synthetic row — it
+  is a read-only review view (the status bar's dirty flag stays
+  repository-wide even when a pathspec hides the row).
 - Pager mode (reading stdin), submodule contents, partial-clone blob
   fetching, bare-repo support.
 
@@ -155,12 +162,17 @@ squint/
 │   │   ├── log.go              # bounded commit listing (Append A)
 │   │   ├── diff.go             # diff-tree, show/diff (unified + merges)
 │   │   ├── status.go           # HEAD state, ahead/behind, dirty flag
+│   │   ├── worktree.go         # worktree status (porcelain v2), staged /
+│   │   │                           #   unstaged patches, untracked reads,
+│   │   │                           #   snapshot + change fingerprint
 │   │   └── exec.go             # runner: env, timeouts, -z discipline, errors
 │   ├── model/                  # Bubble Tea models
 │   │   ├── app.go              # root Model, focus routing, layout sizing
 │   │   ├── commits.go          # commit-list pane
 │   │   ├── files.go            # changed-file list pane
 │   │   ├── detail.go           # message + diff pane
+│   │   ├── worktree.go         # synthetic uncommitted row: projections,
+│   │   │                           #   selection reconciliation, poll handling
 │   │   ├── help.go             # keymap overlay
 │   │   └── keys.go             # fixed default keymap (documented, not remappable)
 │   ├── diff/                   # diff parsing, hunks, side-by-side pairing (pure)
@@ -231,10 +243,24 @@ invocation (`internal/git/exec.go`):
 | Commit diff | `git show --format= --patch [-m\|--cc] <commit> [-- <path>]` |
 | Cumulative diff | `git diff --patch <parent-of-selected> HEAD [--]` |
 | HEAD state | `git status --porcelain=v2 --branch` (branch, ahead/behind, dirty) |
+| Worktree status | `git status --porcelain=v2 -z --untracked-files=all --branch [-- <path>…]` |
+| Staged diff (HEAD→index) | `git diff --cached --patch --no-ext-diff --no-textconv --color=never -M [-- <path>…]` |
+| Unstaged diff (index→worktree) | `git diff --patch --no-ext-diff --no-textconv --color=never -M [-- <path>…]` |
+| Object sizes | `git cat-file --batch-check` — one call, object IDs on stdin |
 
 Merge commits default to the **combined diff** (`--cc`); `p` toggles
 first-parent view (`--first-parent -m`… re-run with
 `--diff-merges=first-parent`).
+
+Worktree commands: pathspecs are always passed after `--`, so Git applies
+its own pathspec semantics (including magic pathspecs) to every category.
+On an unborn HEAD, `git diff --cached` diffs against the empty tree
+without any empty-tree object being created or passed. Unmerged paths come
+back in the unstaged (index→worktree) read as combined (`diff --cc`)
+sections — Git's available worktree conflict diff. `cat-file
+--batch-check` exists only to size `[binary · …]` markers from the index
+or HEAD blobs the status already reported. Untracked content is never
+read through git; it is read directly by squint under the bounds in §13.
 
 ### 6.3 Caching
 
@@ -249,7 +275,20 @@ Small LRU caches, keyed and cleared on refresh generation bump: commit diff
 - On change: bump generation, re-run the commit list + status; keep the
   selected commit stable (§5.1). New commits appear at the top
   automatically — the core "agent is still working" behavior.
-- `r` = manual refresh.
+- The worktree is checked independently of the metadata watcher — worktree
+  files live outside `.git`, so a successful fsnotify watch on `.git`
+  proves nothing about them. A 2s **single-flight** timer issues one
+  lightweight check: one status read plus a change fingerprint. The
+  fingerprint covers the raw status output, the content of paths whose
+  worktree side is dirty (bounded reads), and the stat of untracked
+  paths, so an in-place edit of an already-dirty file — same size, even
+  with a restored mtime — is detected, while an unchanged poll touches
+  neither the selection nor the display. A changed fingerprint schedules
+  a generation-guarded worktree snapshot; the snapshot is one consistent
+  read (status before and after the diff reads, retried once if the
+  worktree changed in between).
+- `r` = manual refresh: re-reads history, status, and the selected
+  worktree snapshot immediately.
 
 ---
 
@@ -278,6 +317,21 @@ Small LRU caches, keyed and cleared on refresh generation bump: commit diff
 - Left pane (default 50% width): commit list — single vertical rail with
   `●` nodes, abbrev hash, relative age, subject. Merge commits show `◆` and
   a `(merge)` marker; HEAD row is highlighted with `(HEAD)`.
+- When the worktree is dirty, a synthetic **Uncommitted changes** row
+  (dirty glyph, bold title, no hash/age/subject — nothing is fabricated)
+  leads the list. It is not counted as a commit and does not consume
+  `-n`. Its file pane lists one row per change, each prefixed with a
+  category marker — `S` staged (green), `W` unstaged (yellow), `?`
+  untracked (green), `U` unmerged (red) — followed by the normal status
+  letter and path; a path changed on more than one side appears once per
+  category, each occurrence individually selectable. Its detail pane is
+  titled `Uncommitted changes` with a `working tree · current state`
+  subtitle — no commit header — followed by one labelled group per
+  category that has files (`Staged (n)`, `Unstaged (n)`,
+  `Untracked (n)`, `Unmerged (n)`). Selecting a row or a file in it
+  (Enter or click) jumps to that exact category+path section; the same
+  keys, mouse, scroll, zoom, and full-row highlight behavior apply as for
+  commit rows.
 - Right top: changed files of the selected commit with status letters.
 - Right bottom: detail — full commit message (scrollable; LLM messages are
   often multi-paragraph), author line (who/what made the change — agent
@@ -343,8 +397,16 @@ squint [options] [<revision-range>] [--] [<path>…]
 | `--version` `--help` | Standard |
 
 A positional revision-range (e.g. `main..feature`) and pathspec pass through
-to `git log`. Unknown git-log-style options pass through with a warning
-overlay if git rejects them.
+to `git log`; the pathspec is *also* passed to the worktree status and
+worktree diff commands after `--`, so it constrains every uncommitted
+category (staged, unstaged, untracked, unmerged) with Git's own pathspec
+semantics, including magic pathspecs. The synthetic row appears only when
+at least one matching change exists. `--since`, revision ranges, and `-n`
+filter real history only — the synthetic row always describes the
+*current* worktree, not the requested range. The status bar's dirty flag
+stays repository-wide even when the pathspec hides the row. Unknown
+git-log-style options pass through with a warning overlay if git rejects
+them.
 
 Exit codes: `0` ok · `1` usage · `2` not a git repo · `3` git failure ·
 `130` interrupted.
@@ -373,6 +435,7 @@ Priorities: **M** = must (1.0), **S** = should (1.0 if feasible).
 | FR-14 | Help overlay `?` with current-pane keymap | M |
 | FR-15 | Mouse: wheel scroll, click select, click file → hunk, drag divider | M |
 | FR-16 | Zoom pane `z`; pane cycling `tab`/`shift+tab` | M |
+| FR-17 | Uncommitted changes: when the worktree is dirty, a synthetic selectable first row — staged / unstaged / untracked / unmerged as labelled, individually selectable file rows and diff groups; safe bounded rendering of untracked content; a 2s single-flight fingerprint check auto-refreshes the view; real-commit behavior unchanged (FR-17 is read-only review, not staging) | M |
 
 ---
 
@@ -401,6 +464,14 @@ Priorities: **M** = must (1.0), **S** = should (1.0 if feasible).
 | `enter` | Focus detail pane |
 | `d` | Since-diff (cumulative to HEAD) |
 | `p` | Toggle first-parent diff for merges |
+
+The synthetic uncommitted row behaves like a commit row for navigation
+(movement keys address it as the top list entry, `G` skips over it to the
+oldest commit) but not for commit-only actions: on that row `d` and `p`
+issue no git command and show a short status-bar hint instead, and `y`/`Y`
+copy nothing (the row has no hash). The detail pane keys (`s`, `i`, `w`,
+`W`, `+`/`-`, hunk and file navigation) work on the uncommitted view the
+same as on commit diffs.
 
 ### 10.3 Files pane
 
@@ -460,6 +531,16 @@ Every mouse action has a key equivalent (shown in help).
 | Unicode/space/quote paths | `-z` + `core.quotePath=false`; tested with `路径/文件.txt` |
 | CRLF | Content passthrough; no normalization by squint |
 | Merge commit | `◆` marker; combined diff default (FR-9) |
+| Untracked file | Rendered as an added-file diff from a bounded direct read (per-file and total caps, NUL-sniff for binary); ignored files are excluded; entries sorted by raw path |
+| Untracked binary / large file | `[binary · size]` marker from the on-disk size; content capped, never fully loaded |
+| Untracked symlink | Shown as `link → target`; the target is never read |
+| Untracked special file (fifo, socket, device) | Explicit placeholder; never opened or read |
+| Untracked file vanishes or changes mid-read | Per-file placeholder; the next refresh recovers |
+| Unresolved merge path | `U` row under the Unmerged group; Git's combined worktree conflict diff when it exists, otherwise an explicit unmerged placeholder — never implied resolved |
+| Intent-to-add | Categorized exactly as Git reports it (unstaged side, `A`); shown as an addition |
+| Dirty unborn HEAD | Row shown; staged additions diff against the empty tree; the first commit lands and the row falls away without a restart |
+| Dirty repo whose history is filtered empty | Row shown when the pathspec matches any change; otherwise the no-matching-history state, not "no commits yet" |
+| Pathspec hides all changes | Synthetic row suppressed; the status bar's dirty flag stays repository-wide |
 | External change mid-read | Generation guard drops stale msgs; refresh re-runs |
 | Terminal resize | Relayout preserving selected row |
 

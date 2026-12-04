@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -56,6 +57,31 @@ type statusLoadedMsg struct {
 	status git.RepoStatus
 	err    error
 	gen    int
+}
+
+// worktreeSnapshotMsg is one full worktree read: the status entries, the
+// categorized diff sections, and the fingerprint of the final status read.
+// gen guards the request generation; sel and opts guard the selection and
+// the viewer options the snapshot was taken under (spec: a snapshot's
+// captured selection + options + generation guard every result).
+type worktreeSnapshotMsg struct {
+	gen     int
+	sel     rowKind
+	opts    string // optsFingerprint at request time
+	entries []git.WtEntry
+	set     git.WtSectionSet
+	fp      string
+	err     error
+}
+
+// worktreePollMsg is the lightweight periodic check: one status read and
+// one fingerprint, no diffs. A changed fingerprint is the trigger for a
+// full WorktreeSnapshot.
+type worktreePollMsg struct {
+	seq     int // globalSeq captured when the poll was armed
+	entries []git.WtEntry
+	fp      string
+	err     error
 }
 
 // tickMsg re-renders relative ages; it carries no generation because it
@@ -219,6 +245,57 @@ func (a App) loadSinceCmd(commit git.Commit) tea.Cmd {
 	}
 }
 
+// optsFingerprint identifies the viewer options that change git's output
+// (whitespace, context, first-parent, word-diff). A worktree snapshot is
+// valid only for the options it was taken under; a different fingerprint
+// is a refetch.
+func (a App) optsFingerprint() string {
+	d := a.diffOpts()
+	return fmt.Sprintf("ws=%t ctx=%d fp=%t wd=%t", d.IgnoreWhitespace, d.Context, d.FirstParent, d.WordDiff)
+}
+
+// loadWorktreeCmd reads the full worktree view — status entries,
+// categorized diff sections, and a change fingerprint — under the viewer
+// options in force now. Pointer receiver: the loading flag must survive
+// into the model the returned command is attributed to.
+func (a *App) loadWorktreeCmd() tea.Cmd {
+	if a.repo == nil {
+		return nil
+	}
+	repo := a.repo
+	paths := a.cfg.Paths
+	opts := a.diffOpts()
+	gen := a.gen
+	sel := a.selKind
+	optFP := a.optsFingerprint()
+	a.wtLoading = true
+	return func() tea.Msg {
+		ctx := context.Background()
+		entries, set, fp, err := git.WorktreeSnapshot(ctx, repo, opts, paths)
+		return worktreeSnapshotMsg{gen: gen, sel: sel, opts: optFP, entries: entries, set: set, fp: fp, err: err}
+	}
+}
+
+// armWorktreePoll arms the next single-flight change check: after the
+// interval it reads status once and fingerprints the worktree, no diffs.
+// Only one poll is in flight at a time; each landed message re-arms the
+// next. A refresh that moves globalSeq invalidates the in-flight poll,
+// whose landing re-arms a fresh one.
+func (a *App) armWorktreePoll() tea.Cmd {
+	if a.repo == nil || a.wtPollArmed {
+		return nil
+	}
+	a.wtPollArmed = true
+	repo := a.repo
+	paths := a.cfg.Paths
+	seq := a.globalSeq
+	return tea.Tick(worktreePollInterval, func(time.Time) tea.Msg {
+		ctx := context.Background()
+		entries, fp, err := git.WorktreePoll(ctx, repo, paths)
+		return worktreePollMsg{seq: seq, entries: entries, fp: fp, err: err}
+	})
+}
+
 // spinKick re-arms the spinner animation chain. The chain stops itself as
 // soon as nothing is loading, so it costs nothing while the UI is idle.
 func (a App) spinKick() tea.Cmd {
@@ -230,25 +307,38 @@ func (a App) spinKick() tea.Cmd {
 
 // anyLoading reports whether any pane is waiting on git.
 func (a App) anyLoading() bool {
-	return a.commitsLoading || a.statusLoading || a.filesStale() || a.detailStale()
+	return a.commitsLoading || a.statusLoading || a.wtLoading || a.filesStale() || a.detailStale()
 }
 
-// filesStale reports whether the file list shown belongs to the selected
-// commit. Staleness is derived, never stored: an in-flight load keeps the
-// pane in its loading state until a message with the matching generation
-// and hash lands.
+// filesStale reports whether the file list shown belongs to the current
+// selection. Staleness is derived, never stored: an in-flight load keeps
+// the pane in its loading state until a matching message lands.
 func (a App) filesStale() bool {
-	return a.selectedHash != "" && a.filesHash != a.selectedHash
-}
-
-// detailStale reports whether the content shown belongs to the selected
-// commit under the current viewer options, in either mode.
-func (a App) detailStale() bool {
-	if a.selectedHash == "" {
+	switch a.selKind {
+	case rowWorktree:
+		return a.wtLoading || !a.wtLoaded
+	case rowCommit:
+		return a.selectedHash != "" && a.filesHash != a.selectedHash
+	default:
 		return false
 	}
-	if a.detail.since.on {
-		return a.detail.since.forHash != a.selectedHash || a.detail.dirtyOpts
+}
+
+// detailStale reports whether the content shown belongs to the current
+// selection under the current viewer options, in either mode.
+func (a App) detailStale() bool {
+	switch a.selKind {
+	case rowWorktree:
+		return a.wtLoading || !a.wtLoaded
+	case rowCommit:
+		if a.selectedHash == "" {
+			return false
+		}
+		if a.detail.since.on {
+			return a.detail.since.forHash != a.selectedHash || a.detail.dirtyOpts
+		}
+		return a.detail.hash != a.selectedHash || a.detail.dirtyOpts
+	default:
+		return false
 	}
-	return a.detail.hash != a.selectedHash || a.detail.dirtyOpts
 }

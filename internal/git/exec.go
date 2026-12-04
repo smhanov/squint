@@ -76,6 +76,13 @@ var gitBinary = sync.OnceValue(func() string {
 // a canceled parent context aborts the command immediately, a deadline that
 // the runner or caller set returns a timed-out GitError.
 func (r *Runner) Run(ctx context.Context, args ...string) ([]byte, error) {
+	return r.RunStdin(ctx, nil, args...)
+}
+
+// RunStdin executes git with args, feeding stdin (e.g. object IDs for
+// `cat-file --batch-check`), and returns stdout. Everything Run guarantees
+// holds here as well.
+func (r *Runner) RunStdin(ctx context.Context, stdin []byte, args ...string) ([]byte, error) {
 	bin := r.bin
 	if bin == "" {
 		bin = gitBinary()
@@ -96,6 +103,9 @@ func (r *Runner) Run(ctx context.Context, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, bin, full...)
 	cmd.Dir = r.dir
 	cmd.Env = append(os.Environ(), "GIT_PAGER=cat")
+	if stdin != nil {
+		cmd.Stdin = bytes.NewReader(stdin)
+	}
 	// After the deadline the process is killed, but grand-children forked
 	// by git may still hold the output pipes open. WaitDelay bounds that
 	// wait so the invocation always returns close to its deadline.

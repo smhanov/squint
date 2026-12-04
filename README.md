@@ -5,6 +5,10 @@
 It shows the last few commits on the current branch and the relevant
 parts of the source they changed: commit list, changed files, and a
 syntax-highlighted diff in one screen — navigable by keyboard and mouse.
+When the worktree is dirty, a synthetic *Uncommitted changes* row leads
+the list — staged, unstaged, untracked, and unmerged changes as labelled,
+individually selectable sections, refreshed automatically as the tree
+changes, and gone the moment it is clean.
 Because sometimes you have to squint at what the machine committed.
 
 ![squint demo](demo/demo.gif)
@@ -40,11 +44,19 @@ and `scoop install squint`.
 
 - **Three panes, one screen** — commits on the left; changed files and
   the diff on the right. Selecting a commit shows everything at once.
+- **Uncommitted first** — a dirty worktree gets a synthetic first row:
+  staged, unstaged, untracked, and unmerged changes as labelled,
+  individually selectable file rows and diff groups. Untracked files are
+  rendered safely (bounded reads, no symlink following, explicit
+  placeholders for what cannot be shown); a conflict path is shown as
+  unmerged, never hidden. It is a review view — no staging, no commits.
 - **Readable code** — syntax-highlighted diffs (chroma), side-by-side
   mode (`s`), intraline word-diff (`i`), wrap (`w`), context control
   (`+`/`-`), whitespace toggle (`W`).
 - **Always current** — squint watches the repository; when your agent
-  commits again, the list updates by itself with the selection kept.
+  commits again, the list updates by itself with the selection kept. The
+  uncommitted row is re-checked every two seconds and re-reads itself
+  when the tree changes — including edits to an already-dirty file.
 - **Zero-friction navigation** — vim keys and full mouse support: wheel
   scrolls, click selects, click a file to jump to its hunk, drag the
   divider to resize. `z` zooms the focused pane; `d` shows everything

@@ -114,6 +114,35 @@ func Git(t *testing.T, dir string, args ...string) string {
 	return gitEnv(t, dir, nil, args...)
 }
 
+// GitAllowFail runs a git command under the fixture environment tolerating
+// a non-zero exit, for commands whose failure is part of the test (a
+// conflicted merge) and returns the combined output.
+func GitAllowFail(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	bin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not found in PATH")
+	}
+	env := []string{
+		"GIT_AUTHOR_NAME=" + authorName,
+		"GIT_AUTHOR_EMAIL=" + authorEmail,
+		"GIT_COMMITTER_NAME=" + authorName,
+		"GIT_COMMITTER_EMAIL=" + authorEmail,
+		"GIT_CONFIG_GLOBAL=" + os.DevNull,
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_PAGER=cat",
+	}
+	full := append([]string{
+		"-c", "commit.gpgsign=false",
+		"-c", "core.autocrlf=false",
+	}, args...)
+	cmd := exec.Command(bin, full...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), env...)
+	out, _ := cmd.CombinedOutput()
+	return string(out)
+}
+
 // gitEnv is Git with extra environment variables layered on top.
 func gitEnv(t *testing.T, dir string, extraEnv []string, args ...string) string {
 	t.Helper()

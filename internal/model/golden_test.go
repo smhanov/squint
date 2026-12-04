@@ -72,6 +72,7 @@ func TestGoldenFrames(t *testing.T) {
 		w, h     int
 		ascii    bool
 		suffix   string // distinguishes mode variants of one fixture+size
+		dirty    bool   // dirty the fixture before startup (the worktree row)
 		interact func(*harness)
 	}
 	interact := func(h *harness) {
@@ -120,6 +121,11 @@ func TestGoldenFrames(t *testing.T) {
 		{name: testfixture.Basic, w: 120, h: 40, suffix: "-intraline", interact: intraline},
 		{name: testfixture.Basic, w: 120, h: 40, suffix: "-since", interact: since},
 		{name: testfixture.Basic, w: 120, h: 40, suffix: "-zoom", interact: zoomed},
+		// The synthetic "Uncommitted changes" row: the fixture starts
+		// dirty (a staged edit reversed in the worktree, an unstaged
+		// edit, and an untracked file), so startup lands on the row
+		// with its category-tagged files and sections.
+		{name: testfixture.Basic, w: 120, h: 40, suffix: "-dirty", dirty: true},
 	}
 	for _, g := range goldens {
 		name := fmt.Sprintf("%s-%dx%d", g.name, g.w, g.h)
@@ -128,8 +134,15 @@ func TestGoldenFrames(t *testing.T) {
 		}
 		name += g.suffix
 		t.Run(name, func(t *testing.T) {
-			h := sizedHarness(t, g.name, g.w, g.h, g.ascii)
-			g.interact(h)
+			var h *harness
+			if g.dirty {
+				h = sizedHarnessDirty(t, g.name, g.w, g.h, g.ascii)
+			} else {
+				h = sizedHarness(t, g.name, g.w, g.h, g.ascii)
+			}
+			if g.interact != nil {
+				g.interact(h)
+			}
 			frame := forceProfile(h.frame())
 			path := filepath.Join(goldenDir, name+".txt")
 			if *updateGoldens {
@@ -161,7 +174,34 @@ func TestGoldenFrames(t *testing.T) {
 // goldenHarness differs from newHarness only in frame size and ASCII mode.
 func sizedHarness(t *testing.T, name testfixture.Name, w, hgt int, ascii bool) *harness {
 	t.Helper()
+	setPollInterval(t, 5*time.Millisecond)
 	root := testfixture.New(t, name)
+	repo, err := git.DiscoverRepo(root)
+	if err != nil {
+		t.Fatalf("discover fixture repo: %v", err)
+	}
+	h := &harness{t: t, repo: repo}
+	h.app = New(Config{
+		RepoName:     "demo",
+		HasCommits:   name != testfixture.Empty,
+		Repo:         repo,
+		Now:          func() time.Time { return pinnedNow },
+		NoAnimations: true,
+		ASCII:        ascii,
+	})
+	h.send(tea.WindowSizeMsg{Width: w, Height: hgt})
+	h.exec(h.app.Init())
+	return h
+}
+
+// sizedHarnessDirty is sizedHarness with the fixture dirtied before the
+// app starts, so the first worktree check lands during startup and the
+// synthetic row takes the initial selection.
+func sizedHarnessDirty(t *testing.T, name testfixture.Name, w, hgt int, ascii bool) *harness {
+	t.Helper()
+	setPollInterval(t, 5*time.Millisecond)
+	root := testfixture.New(t, name)
+	dirtyBasic(t, root)
 	repo, err := git.DiscoverRepo(root)
 	if err != nil {
 		t.Fatalf("discover fixture repo: %v", err)

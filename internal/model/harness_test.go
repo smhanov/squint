@@ -23,15 +23,26 @@ var pinnedNow = time.Date(2025, 1, 1, 1, 0, 0, 0, time.UTC)
 
 // harness drives the root model without a terminal.
 type harness struct {
-	t    *testing.T
-	app  App
-	repo *git.Repo
+	t          *testing.T
+	app        App
+	repo       *git.Repo
+	pollStreak int // consecutive worktree poll messages exec has fed
+}
+
+// setPollInterval shortens the worktree poll cadence for the test and
+// restores the default afterwards.
+func setPollInterval(t *testing.T, d time.Duration) {
+	t.Helper()
+	old := worktreePollInterval
+	worktreePollInterval = d
+	t.Cleanup(func() { worktreePollInterval = old })
 }
 
 // newHarness builds the named fixture and a sized, fully loaded model at
 // 120×40.
 func newHarness(t *testing.T, name testfixture.Name) *harness {
 	t.Helper()
+	setPollInterval(t, 5*time.Millisecond)
 	root := testfixture.New(t, name)
 	repo, err := git.DiscoverRepo(root)
 	if err != nil {
@@ -59,6 +70,15 @@ func (h *harness) send(msg tea.Msg) {
 	h.exec(cmd)
 }
 
+// poll feeds one worktree poll message through Update as the armed tick
+// would, executing the resulting commands. A fp equal to the app's
+// current fingerprint models an unchanged check; any other value models
+// a detected change.
+func (h *harness) poll(entries []git.WtEntry, fp string) {
+	h.t.Helper()
+	h.send(worktreePollMsg{seq: h.app.globalSeq, entries: entries, fp: fp})
+}
+
 // sendNoExec feeds one message through Update without executing the
 // returned command; the caller keeps it for later (race simulations).
 func (h *harness) sendNoExec(msg tea.Msg) tea.Cmd {
@@ -68,26 +88,44 @@ func (h *harness) sendNoExec(msg tea.Msg) tea.Cmd {
 	return cmd
 }
 
+// maxPollStreak bounds how many consecutive worktree poll messages exec
+// will feed: the poll re-arms itself in every branch, so an unbounded
+// chain would tick the 5ms interval forever.
+const maxPollStreak = 2
+
 // exec runs a command, feeding data messages back through Update
 // recursively (tea.Batch unwraps into its sub-commands).
 func (h *harness) exec(cmd tea.Cmd) {
 	h.t.Helper()
+	h.pollStreak = 0
+	h.execCmd(cmd)
+}
+
+func (h *harness) execCmd(cmd tea.Cmd) {
 	if cmd == nil {
 		return
 	}
 	msg := cmd()
 	if batch, ok := msg.(tea.BatchMsg); ok {
 		for _, c := range batch {
-			h.exec(c)
+			h.execCmd(c)
 		}
 		return
 	}
 	if !isDataMsg(msg) {
 		return // tick/spinner animation: never processed in tests
 	}
+	if _, isPoll := msg.(worktreePollMsg); isPoll {
+		if h.pollStreak >= maxPollStreak {
+			return // the poll re-arms itself; stop the chain here
+		}
+		h.pollStreak++
+	} else {
+		h.pollStreak = 0
+	}
 	next, cmd := h.app.Update(msg)
 	h.app = h.model(next)
-	h.exec(cmd)
+	h.execCmd(cmd)
 }
 
 func (h *harness) model(m tea.Model) App {
@@ -103,7 +141,8 @@ func (h *harness) model(m tea.Model) App {
 // driving an animation).
 func isDataMsg(msg tea.Msg) bool {
 	switch msg.(type) {
-	case commitsLoadedMsg, filesLoadedMsg, diffLoadedMsg, sinceLoadedMsg, statusLoadedMsg:
+	case commitsLoadedMsg, filesLoadedMsg, diffLoadedMsg, sinceLoadedMsg, statusLoadedMsg,
+		worktreeSnapshotMsg, worktreePollMsg:
 		return true
 	}
 	return false

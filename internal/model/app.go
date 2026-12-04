@@ -37,8 +37,23 @@ const (
 	stateNoSize    state = iota // before a usable terminal size is known
 	stateOK                     // repository with commits: three panes
 	stateEmptyRepo              // repository without commits
+	stateNoMatch                // filters matched no commits and the tree is clean
 	stateTooSmall               // terminal below the minimum size
 )
+
+// rowKind identifies what the commit-list selection refers to.
+type rowKind int
+
+const (
+	rowNone     rowKind = iota // nothing selected
+	rowWorktree                // the synthetic "Uncommitted changes" row
+	rowCommit                  // a real commit, tracked by selectedHash
+)
+
+// worktreePollInterval is the cadence of the single-flight worktree change
+// check. It runs independently of the git-metadata watcher (spec §9) and is
+// short enough to satisfy the two-interval freshness bound.
+var worktreePollInterval = 2 * time.Second
 
 // paneLayout is the derived geometry of the three panes; all values are
 // outer sizes including borders.
@@ -130,6 +145,8 @@ type App struct {
 	commits           []git.Commit
 	commitIndex       map[string]int // hash → list position, rebuilt per load
 	selectedHash      string
+	selKind           rowKind // what selectedHash (or the synthetic row) refers to
+	selManual         bool    // selection came from a key/mouse action, not auto
 	cursor            int
 	commitsLoading    bool
 	commitsLoadedOnce bool
@@ -141,19 +158,38 @@ type App struct {
 	// nowFn is the wall clock; tests pin it for deterministic ages.
 	nowFn func() time.Time
 
-	// Files pane state.
-	filesHash  string // hash the loaded file list belongs to
-	files      []git.FileEntry
-	fileCursor int
-	filesErr   string
-	filesView  ui.Scroller
+	// Files pane state. files is the active view's projection: the
+	// selected commit's changed files, or the worktree's category-tagged
+	// entries when the synthetic row is selected.
+	filesHash   string     // hash the loaded commit file list belongs to
+	commitFiles []filesRow // last commit's file list (filesLoadedMsg)
+	files       []filesRow // active-view projection shown in the pane
+	fileCursor  int
+	filesErr    string
+	filesView   ui.Scroller
+
+	// Worktree state: the synthetic "Uncommitted changes" row.
+	//
+	// wtEntries is the last pathspec-scoped status read; the row is
+	// visible when it is non-empty. wtContent and wtFP come from a full
+	// WorktreeSnapshot taken under the viewer options in force at load
+	// time (wtOptsFP); a poll whose fingerprint disagrees with wtFP is a
+	// change worth a guarded reload.
+	wtEntries   []git.WtEntry
+	wtContent   git.WtSectionSet
+	wtFP        string
+	wtOptsFP    string
+	wtLoading   bool
+	wtLoaded    bool
+	wtPollArmed bool
 
 	// Detail pane state (message + diff).
 	detail detailPane
 
 	// Status bar state.
-	status        git.RepoStatus
-	statusLoading bool
+	status           git.RepoStatus
+	statusLoading    bool
+	statusLoadedOnce bool
 
 	focus    paneFocus
 	help     bool
@@ -226,14 +262,18 @@ func New(cfg Config) App {
 	return a
 }
 
-// Init starts the commit-list and status loads, plus the watcher drain
-// when watching is on. The 30-second re-render tick and the spinner
-// animation arm on the first window-size message.
+// Init starts the commit-list and status loads, arms the periodic
+// worktree change check, and starts the watcher drain when watching is
+// on. The 30-second re-render tick and the spinner animation arm on the
+// first window-size message.
 func (a App) Init() tea.Cmd {
 	if a.repo == nil {
 		return nil
 	}
 	cmds := []tea.Cmd{a.loadCommitsCmd(), a.loadStatusCmd()}
+	if p := a.armWorktreePoll(); p != nil {
+		cmds = append(cmds, p)
+	}
 	if a.watcher != nil {
 		cmds = append(cmds, watchCmd(a.watcher))
 	}
@@ -273,6 +313,12 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case statusLoadedMsg:
 		return a.statusLoaded(msg)
+
+	case worktreeSnapshotMsg:
+		return a.worktreeSnapshot(msg)
+
+	case worktreePollMsg:
+		return a.worktreePoll(msg)
 
 	case watch.UpdateMsg:
 		// The repository changed under us (spec §6.4): reload list and
@@ -326,20 +372,59 @@ func (a App) updateWindowSize(msg tea.WindowSizeMsg) (tea.Model, tea.Cmd) {
 	return a, nil
 }
 
-// applyState recomputes the coarse state from size, repository, and load
-// results.
+// hasCommitsLive reports whether the repository has commits, from the live
+// status read once it has landed (an unborn HEAD reports an empty OID);
+// until then the startup Config.HasCommits is the prior.
+func (a App) hasCommitsLive() bool {
+	if a.statusLoadedOnce {
+		return a.status.OID != ""
+	}
+	return a.cfg.HasCommits
+}
+
+// wtVisible reports whether the synthetic uncommitted row is shown: the
+// pathspec-scoped status read found at least one change.
+func (a App) wtVisible() bool { return len(a.wtEntries) > 0 }
+
+// wtOffset is the number of synthetic rows above the commit list (0 or 1):
+// the display row of commit i is i + wtOffset.
+func (a App) wtOffset() int {
+	if a.wtVisible() {
+		return 1
+	}
+	return 0
+}
+
+// applyState recomputes the coarse state from size, the live repository
+// status, and the worktree row. An unborn (or filtered-empty) repository
+// with a dirty worktree still gets the three-pane view around the row; a
+// clean one keeps "No commits yet", and a filtered-empty one with
+// commits but no matching history gets its own state.
 func (a *App) applyState() {
 	switch {
 	case a.width <= 0 || a.height <= 0:
 		a.state = stateNoSize
 	case a.width < minWidth || a.height < minHeight:
 		a.state = stateTooSmall
-	case !a.cfg.HasCommits:
-		a.state = stateEmptyRepo
-	case a.repo != nil && a.commitsLoadedOnce && len(a.commits) == 0:
-		a.state = stateEmptyRepo
+	case a.hasCommitsLive():
+		if a.commitsLoadedOnce && len(a.commits) == 0 && !a.wtVisible() {
+			a.state = stateNoMatch // filters matched nothing, tree clean
+		} else {
+			a.state = stateOK
+		}
+	case a.statusLoadedOnce:
+		if a.wtVisible() {
+			a.state = stateOK // dirty unborn repo: the row carries the panes
+		} else {
+			a.state = stateEmptyRepo
+		}
 	default:
-		a.state = stateOK
+		// The live status has not landed: use the startup prior.
+		if a.cfg.HasCommits {
+			a.state = stateOK
+		} else {
+			a.state = stateEmptyRepo
+		}
 	}
 }
 
@@ -434,7 +519,17 @@ func (a App) updateKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		a.errOverlay, a.errFrom = "", ""
 		return a, nil
 	}
-	if a.help || a.state != stateOK {
+	if a.help {
+		return a, nil
+	}
+	if key == "r" && a.repo != nil {
+		// Manual refresh re-reads the list, the status, and the
+		// worktree check. It is a global key (spec §10.1): available
+		// in every repository state, so a filtered-empty or unborn
+		// view re-arms after external changes.
+		return a.refresh()
+	}
+	if a.state != stateOK {
 		return a, nil
 	}
 
@@ -442,8 +537,6 @@ func (a App) updateKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "tab", "shift+tab":
 		a.setFocus(a.focus.cycle(key == "shift+tab"))
 		return a, nil
-	case "r":
-		return a.refresh()
 	}
 	if f, ok := focusDirect(key); ok {
 		a.setFocus(f)
@@ -476,7 +569,9 @@ func (a App) closeWatch() tea.Cmd {
 // by hash: after the list lands, the cursor re-derives from selectedHash
 // (spec §5.1, FR-12). Stale pane data is re-fetched, and a diff refetch
 // left dirty by an in-flight viewer option change is re-issued too,
-// because its message was dropped when the generation moved.
+// because its message was dropped when the generation moved. The selected
+// worktree view is live, so r always re-reads it; the change poll stays
+// armed across the refresh.
 func (a App) refresh() (tea.Model, tea.Cmd) {
 	if a.repo == nil {
 		return a, nil
@@ -486,77 +581,197 @@ func (a App) refresh() (tea.Model, tea.Cmd) {
 	a.commitsLoading = true
 	a.statusLoading = true
 	cmds := []tea.Cmd{a.loadCommitsCmd(), a.loadStatusCmd()}
-	if a.needsFanout() {
-		if f := a.startFanout(); f != nil {
-			cmds = append(cmds, f)
+	switch a.selKind {
+	case rowWorktree:
+		if !a.wtLoading {
+			cmds = append(cmds, a.loadWorktreeCmd(), a.spinKick())
 		}
-	} else if a.detail.dirtyOpts && a.selectedHash != "" && a.cursor < len(a.commits) {
-		// A diff refetch left dirty by an option change mid-refresh is
-		// re-issued in the pane's current mode.
-		if a.detail.since.on {
-			cmds = append(cmds, a.loadSinceCmd(a.commits[a.cursor]), a.spinKick())
-		} else {
-			cmds = append(cmds, a.loadDiffCmd(a.commits[a.cursor]), a.spinKick())
+	case rowCommit:
+		if a.needsFanout() {
+			if f := a.startFanout(); f != nil {
+				cmds = append(cmds, f)
+			}
+		} else if a.detail.dirtyOpts && a.selectedHash != "" && a.cursor < len(a.commits) {
+			// A diff refetch left dirty by an option change mid-refresh
+			// is re-issued in the pane's current mode.
+			if a.detail.since.on {
+				cmds = append(cmds, a.loadSinceCmd(a.commits[a.cursor]), a.spinKick())
+			} else {
+				cmds = append(cmds, a.loadDiffCmd(a.commits[a.cursor]), a.spinKick())
+			}
 		}
+	}
+	if p := a.armWorktreePoll(); p != nil {
+		cmds = append(cmds, p)
 	}
 	return a, tea.Batch(cmds...)
 }
 
-// needsFanout reports whether the panes are missing data for the selected
-// commit. Because hashes are immutable, a refresh that re-derives the same
-// selection does not re-fetch its files or diff.
+// needsFanout reports whether the panes are missing data for the current
+// selection. A commit's files and diff are immutable, so a refresh that
+// re-derives the same selection does not re-fetch them; the worktree
+// content is live and reloads when its options or snapshot do.
 func (a App) needsFanout() bool {
-	if a.repo == nil || a.selectedHash == "" {
+	if a.repo == nil {
 		return false
 	}
-	return a.filesHash != a.selectedHash || a.detail.hash != a.selectedHash
+	switch a.selKind {
+	case rowCommit:
+		return a.selectedHash != "" &&
+			(a.filesHash != a.selectedHash || a.detail.hash != a.selectedHash)
+	case rowWorktree:
+		return !a.wtLoaded || a.wtOptsFP != a.optsFingerprint()
+	default:
+		return false
+	}
 }
 
-// startFanout starts the files and diff loads for the current selection.
-// The detail header renders immediately from the commit already in the
-// list; only the diff body waits on git. Content belonging to a different
-// commit is dropped, never shown half-overlapping the new header.
+// startFanout starts the content loads for the current selection: the
+// commit's files and diff, or the worktree snapshot for the synthetic row.
+// For commits the detail header renders immediately from the commit
+// already in the list; only the diff body waits on git. Content belonging
+// to a different selection is dropped, never shown half-overlapping the
+// new header.
 //
 // It takes a pointer receiver on purpose: the state changes must survive
 // in the caller's model, which is exactly what the returned command is
 // attributed to.
 func (a *App) startFanout() tea.Cmd {
-	if !a.needsFanout() || a.cursor >= len(a.commits) {
+	if !a.needsFanout() {
 		return nil
 	}
-	commit := a.commits[a.cursor]
-	a.fileCursor = 0
-	a.filesErr = ""
-	a.detail.err = ""
-	if a.detail.commit.Hash != commit.Hash {
-		a.detail.dropContent()
+	switch a.selKind {
+	case rowCommit:
+		if a.cursor >= len(a.commits) {
+			return nil
+		}
+		commit := a.commits[a.cursor]
+		a.fileCursor = 0
+		a.filesErr = ""
+		a.detail.err = ""
+		if a.detail.commit.Hash != commit.Hash {
+			a.detail.dropContent()
+		}
+		a.detail.commit = commit
+		a.projectCommitFiles()
+		a.rebuildFilesLines()
+		a.rebuildDetailLines()
+		return tea.Batch(a.loadFilesCmd(commit), a.loadDiffCmd(commit), a.spinKick())
+	case rowWorktree:
+		// The panes were re-pointed by selectWorktree; the snapshot
+		// read itself is the fan-out.
+		return tea.Batch(a.loadWorktreeCmd(), a.spinKick())
 	}
-	a.detail.commit = commit
-	a.rebuildFilesLines()
-	a.rebuildDetailLines()
-	return tea.Batch(a.loadFilesCmd(commit), a.loadDiffCmd(commit), a.spinKick())
+	return nil
 }
 
-// selectAt moves the selection to index i, tracking it by hash. Every
-// actual change bumps the generation, killing any loads for the previous
-// selection, and drops selection-scoped viewer state. It reports whether
-// the selection changed.
-func (a *App) selectAt(i int) bool {
+// selectCommitAt moves the selection to the real commit at list index ci,
+// tracked by full hash so list offsets (the synthetic row) never move it.
+// Every actual change bumps the generation, killing loads for the previous
+// selection, and re-points the panes at the commit: cached content (files
+// list, diff) re-projects without a refetch, everything else shows its
+// loading state until the fan-out lands. It reports whether the selection
+// changed.
+func (a *App) selectCommitAt(ci int) bool {
 	if len(a.commits) == 0 {
 		return false
 	}
-	i = clamp(i, 0, len(a.commits)-1)
-	a.cursor = i
-	h := a.commits[i].Hash
-	if h == a.selectedHash {
+	ci = clamp(ci, 0, len(a.commits)-1)
+	commit := a.commits[ci]
+	changed := a.selKind != rowCommit || a.selectedHash != commit.Hash
+	a.cursor = ci
+	a.selKind = rowCommit
+	a.selectedHash = commit.Hash
+	a.selManual = true
+	if changed {
+		a.gen++
+		a.pendingG = false
+		a.resetSelectionScoped()
+		a.projectCommitFiles()
+		a.fileCursor = 0
+		a.filesErr = ""
+		a.detail.err = ""
+		if a.detail.hash == commit.Hash && !a.detail.dirtyOpts {
+			// The loaded diff is this commit's under the current viewer
+			// options: restore its header (the worktree view had cleared
+			// it) and read position without re-fetching.
+			a.detail.commit = commit
+			a.detail.wt = nil
+			a.detail.row = 0
+			a.detail.view.Top()
+		} else {
+			// Content missing or options moved: drop it; the dropped hash
+			// marks the detail stale so the fan-out refetches it.
+			a.detail.dropContent()
+			a.detail.dirtyOpts = false
+			a.detail.commit = commit
+		}
+		a.rebuildFilesLines()
+		a.rebuildDetailLines()
+	}
+	a.rebuildCommitsLines()
+	return changed
+}
+
+// selectWorktree moves the selection onto the synthetic uncommitted row.
+// The panes switch to the worktree view (category-tagged files and
+// diff sections); the commit cursor is left in place so navigation off
+// the row lands on a sensible commit.
+func (a *App) selectWorktree() bool {
+	if !a.wtVisible() {
 		return false
 	}
-	a.selectedHash = h
-	a.gen++
-	a.pendingG = false
-	a.resetSelectionScoped()
+	changed := a.selKind != rowWorktree
+	a.selKind = rowWorktree
+	a.selectedHash = ""
+	a.selManual = true
+	if changed {
+		a.gen++
+		a.pendingG = false
+		a.resetSelectionScoped()
+		// The commit's loaded content stays cached (hidden behind the
+		// worktree view) so returning to it does not re-fetch; only the
+		// header and the read position reset.
+		a.detail.commit = git.Commit{}
+		a.detail.row = 0
+		a.detail.view.Top()
+		a.detail.err = ""
+		a.filesErr = ""
+		a.projectWorktreeFiles()
+		a.applyWorktreeDetail()
+		a.fileCursor = 0
+		a.rebuildFilesLines()
+		a.rebuildDetailLines()
+	}
 	a.rebuildCommitsLines()
-	return true
+	return changed
+}
+
+// selectVirtual moves the selection to a virtual list row: row 0 is the
+// synthetic worktree row while it is visible, and row i+wtOffset is commit
+// i. Out-of-range rows clamp, so the top and bottom rows are stable
+// targets for gg and G.
+func (a *App) selectVirtual(v int) bool {
+	max := a.wtOffset() + len(a.commits) - 1
+	if max < 0 {
+		max = 0
+	}
+	v = clamp(v, 0, max)
+	if v == 0 && a.wtVisible() {
+		return a.selectWorktree()
+	}
+	return a.selectCommitAt(v - a.wtOffset())
+}
+
+// virtualRow is the display row of the current selection.
+func (a App) virtualRow() int {
+	if a.selKind == rowWorktree {
+		return 0
+	}
+	if a.selKind != rowCommit {
+		return 0
+	}
+	return a.cursor + a.wtOffset()
 }
 
 // resetSelectionScoped drops viewer state tied to one commit: the merge
@@ -602,16 +817,33 @@ func (a App) commitsLoaded(msg commitsLoadedMsg) (tea.Model, tea.Cmd) {
 
 	switch {
 	case len(a.commits) == 0:
-		// An unborn branch or an emptied window: the empty screen.
-		a.selectedHash = ""
+		// An unborn branch or an emptied window: a dirty worktree keeps
+		// the three-pane view around the synthetic row, which carries
+		// its own panes; a clean one has nothing selected.
+		if a.selKind == rowCommit {
+			a.selKind = rowNone
+			a.selectedHash = ""
+			a.resetSelectionScoped()
+			a.files = nil
+			a.filesHash = ""
+			a.fileCursor = 0
+			a.detail.reset()
+		}
+	case a.selKind == rowWorktree:
+		// The synthetic row is selected and stays selected while it is
+		// visible; the commit cursor keeps its position for navigation.
+		if a.selectedHash != "" {
+			if i, ok := a.commitIndex[a.selectedHash]; ok {
+				a.cursor = i
+			}
+		}
+	case a.selKind != rowCommit:
+		// Nothing was selected (a fresh start or a prior fallback): the
+		// first commit is the starting point; the worktree row claims
+		// the selection in the reconcile below when it is visible.
 		a.cursor = 0
-		a.resetSelectionScoped()
-		a.files = nil
-		a.filesHash = ""
-		a.fileCursor = 0
-		a.detail.reset()
-	case a.selectedHash == "":
-		a.cursor = 0
+		a.selKind = rowCommit
+		a.selManual = false
 		a.selectedHash = a.commits[0].Hash
 		a.resetSelectionScoped()
 	default:
@@ -621,13 +853,18 @@ func (a App) commitsLoaded(msg commitsLoadedMsg) (tea.Model, tea.Cmd) {
 		if !ok {
 			i = min(a.cursor, len(a.commits)-1)
 			a.selectedHash = a.commits[i].Hash
+			a.selManual = false
 			a.resetSelectionScoped()
 		}
 		a.cursor = i
 	}
+	// Align the selection with the row's presence regardless of arrival
+	// order: a vanished row falls back to the first commit, a newly
+	// visible row takes the non-manual initial selection.
+	a.reconcileWorktreeRow()
 	a.rebuildCommitsLines()
 	a.applyState()
-	if len(a.commits) == 0 {
+	if a.selKind == rowNone {
 		a.rebuildDetailLines()
 		return a, nil
 	}
@@ -635,16 +872,18 @@ func (a App) commitsLoaded(msg commitsLoadedMsg) (tea.Model, tea.Cmd) {
 }
 
 func (a App) filesLoaded(msg filesLoadedMsg) (tea.Model, tea.Cmd) {
-	if msg.gen != a.gen || msg.hash != a.selectedHash {
+	if msg.gen != a.gen || msg.hash != a.selectedHash || a.selKind != rowCommit {
 		return a, nil
 	}
 	a.filesErr = ""
 	if msg.err != nil {
 		a.filesErr = msg.err.Error()
+		a.commitFiles = nil
 		a.files = nil
 		a.fail("files", msg.err)
 	} else {
-		a.files = msg.files
+		a.commitFiles = commitFileRows(msg.files)
+		a.files = a.commitFiles
 		a.succeed("files")
 	}
 	a.filesHash = msg.hash
@@ -687,11 +926,20 @@ func (a App) statusLoaded(msg statusLoadedMsg) (tea.Model, tea.Cmd) {
 	}
 	a.statusLoading = false
 	if msg.err != nil {
+		// A failed status read is not a clean tree and not an unborn
+		// one: the startup prior keeps the coarse state until a read
+		// succeeds.
 		a.fail("status", msg.err)
 		return a, nil
 	}
 	a.succeed("status")
 	a.status = msg.status
+	a.statusLoadedOnce = true
+	// The live status can move the coarse state without any selection
+	// change — an unborn HEAD that got its first commit while the app
+	// was open, or a filtered window on a repository that does have
+	// commits — so the state re-derives from it.
+	a.applyState()
 	return a, nil
 }
 
@@ -699,6 +947,8 @@ func (a App) statusLoaded(msg statusLoadedMsg) (tea.Model, tea.Cmd) {
 func (a App) now() time.Time { return a.nowFn() }
 
 // scrollPercent is the focused pane's scroll percentage for the hints bar.
+// The commits pane counts virtual rows: the synthetic worktree row (when
+// visible) is row 0, above the commit list.
 func (a App) scrollPercent() int {
 	switch a.focus {
 	case focusFiles:
@@ -706,7 +956,7 @@ func (a App) scrollPercent() int {
 	case focusDetail:
 		return int(a.detail.view.Percent() * 100)
 	default:
-		return percentPosition(a.cursor, len(a.commits))
+		return percentPosition(a.virtualRow(), len(a.commits)+a.wtOffset())
 	}
 }
 
@@ -751,6 +1001,8 @@ func (a App) content() string {
 		return a.tooSmallView()
 	case stateEmptyRepo:
 		return a.emptyView()
+	case stateNoMatch:
+		return a.noMatchView()
 	}
 	if a.help {
 		return a.helpOverlay()
@@ -837,5 +1089,15 @@ func (a App) emptyView() string {
 	fmt.Fprintf(&b, "%s\n\n", ui.StyleBold.Render("squint · "+a.cfg.RepoName))
 	fmt.Fprint(&b, "No commits yet.\n\n")
 	fmt.Fprintf(&b, "%s", ui.StyleFaint.Render("Make the first commit and squint will show it here."))
+	return b.String()
+}
+
+// noMatchView renders the state where the repository has commits but the
+// active filters matched none of them and the worktree is clean.
+func (a App) noMatchView() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s\n\n", ui.StyleBold.Render("squint · "+a.cfg.RepoName))
+	fmt.Fprint(&b, "No matching history.\n\n")
+	fmt.Fprintf(&b, "%s", ui.StyleFaint.Render("The current filters matched no commits. Adjust or clear them to see history."))
 	return b.String()
 }

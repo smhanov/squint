@@ -80,10 +80,15 @@ func TestExitCode(t *testing.T) {
 	}
 }
 
-// spanFor finds the recorded file span for a path.
+// spanFor finds the recorded file span for a commit-view path (key is
+// the path alone); spansForKey matches a full composite key.
 func (h *harness) spanFor(path string) (fileSpan, bool) {
+	return h.spansForKey(fileKey{path: path})
+}
+
+func (h *harness) spansForKey(key fileKey) (fileSpan, bool) {
 	for _, s := range h.app.detail.spans {
-		if s.path == path {
+		if s.key == key {
 			return s, true
 		}
 	}
@@ -321,7 +326,7 @@ func TestFileSelectScrollsDetail(t *testing.T) {
 	if h.app.fileCursor != 1 {
 		t.Fatalf("fileCursor = %d, want 1", h.app.fileCursor)
 	}
-	want := h.app.files[1].Path
+	want := h.app.files[1].entry.Path
 	h.press("enter")
 
 	if h.app.focus != focusDetail {
@@ -347,7 +352,7 @@ func TestFileSelectScrollsDetail(t *testing.T) {
 	for range 30 {
 		h2.press("j")
 	}
-	path := h2.app.files[h2.app.fileCursor].Path
+	path := h2.app.files[h2.app.fileCursor].entry.Path
 	h2.press("enter")
 	span, ok = h2.spanFor(path)
 	if !ok {
@@ -418,7 +423,7 @@ func TestStaleMessagesDropped(t *testing.T) {
 
 	// A files message with the old generation must not land.
 	h.send(filesLoadedMsg{hash: h.app.selectedHash, files: []git.FileEntry{{Status: 'A', Path: "bogus.txt"}}, gen: gen - 1})
-	if len(h.app.files) > 0 && h.app.files[0].Path == "bogus.txt" {
+	if len(h.app.files) > 0 && h.app.files[0].entry.Path == "bogus.txt" {
 		t.Error("stale filesLoadedMsg was applied")
 	}
 	// Same for status.
@@ -760,7 +765,7 @@ func TestStatusColors(t *testing.T) {
 
 // File rows: rename display, truncation, reverse-video selection.
 func TestFileRows(t *testing.T) {
-	rename := git.FileEntry{Status: 'R', Orig: "src/old.go", Path: "src/new.go"}
+	rename := commitRowFile(git.FileEntry{Status: 'R', Orig: "src/old.go", Path: "src/new.go"})
 	row := fileRow(rename, false, 60, false)
 	if !strings.Contains(row, "src/old.go → src/new.go") {
 		t.Errorf("rename row %q missing old → new", row)
@@ -769,13 +774,13 @@ func TestFileRows(t *testing.T) {
 		t.Errorf("ASCII rename row %q missing old -> new", row)
 	}
 
-	long := git.FileEntry{Status: 'M', Path: strings.Repeat("d/", 30) + "file.txt"}
+	long := commitRowFile(git.FileEntry{Status: 'M', Path: strings.Repeat("d/", 30) + "file.txt"})
 	row = fileRow(long, false, 40, false)
 	if w := lipgloss.Width(row); w > 40 {
 		t.Errorf("row width %d exceeds 40", w)
 	}
 
-	sel := git.FileEntry{Status: 'M', Path: "x.go"}
+	sel := commitRowFile(git.FileEntry{Status: 'M', Path: "x.go"})
 	row = fileRow(sel, true, 40, false)
 	assertFullHighlight(t, "selected file row", row, 40, false)
 }

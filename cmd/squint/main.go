@@ -254,9 +254,15 @@ through to git log.
 The screen has three panes: commits on the left; changed files and the
 diff on the right. Selecting a commit shows its message, files, and
 syntax-highlighted diff; squint watches the repository and picks up new
-commits automatically while the selection stays put. Everything below is
-also available through the mouse (wheel scrolls, click selects, drag the
-divider resizes) and in the in-app help (?).
+commits automatically while the selection stays put. If the worktree is
+dirty, a synthetic "Uncommitted changes" row leads the list — staged,
+unstaged, untracked, and unmerged changes as labelled, individually
+selectable sections, refreshed automatically as the tree changes. It is
+a review view, not a commit: no hash or metadata of its own, not counted
+in the -n window, and d / p on that row show a hint instead of running a
+git command. Everything below is also available through the mouse
+(wheel scrolls, click selects, drag the divider resizes) and in the
+in-app help (?).
 
 Keys — global:
   j / k, arrows    move selection or scroll

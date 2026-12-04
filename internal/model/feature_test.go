@@ -208,12 +208,13 @@ func TestBinarySizeNote(t *testing.T) {
 
 // Submodule entries render with the gitlink glyph and abbreviated sha.
 func TestSubmoduleFileRow(t *testing.T) {
-	row := fileRow(git.FileEntry{Status: 'A', Path: "vendor/lib", Submodule: "0123456789abcdef0123456789abcdef01234567"}, false, 40, false)
+	sub := commitRowFile(git.FileEntry{Status: 'A', Path: "vendor/lib", Submodule: "0123456789abcdef0123456789abcdef01234567"})
+	row := fileRow(sub, false, 40, false)
 	plain := stripANSI(row)
 	if !strings.Contains(plain, "⋗ vendor/lib @0123456") {
 		t.Errorf("submodule row = %q, want ⋗ glyph + abbreviated sha", plain)
 	}
-	ascii := stripANSI(fileRow(git.FileEntry{Status: 'A', Path: "vendor/lib", Submodule: "0123456789abcdef0123456789abcdef01234567"}, false, 40, true))
+	ascii := stripANSI(fileRow(sub, false, 40, true))
 	if !strings.Contains(ascii, "> vendor/lib @0123456") {
 		t.Errorf("ascii submodule row = %q, want > glyph", ascii)
 	}

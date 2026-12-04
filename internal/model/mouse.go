@@ -192,7 +192,7 @@ func (a App) mouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 	}
 	switch hit.pane {
 	case focusCommits:
-		if hit.row < 0 || hit.row >= len(a.commits) {
+		if hit.row < 0 || hit.row >= len(a.commits)+a.wtOffset() {
 			return a, nil
 		}
 		if a.isDoubleClick(focusCommits, hit.row) {
@@ -203,7 +203,9 @@ func (a App) mouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		a.setFocus(focusCommits)
-		a.selectAt(hit.row)
+		// The hit row is a virtual row: the synthetic worktree row
+		// when it is visible, else the commit at the offset position.
+		a.selectVirtual(hit.row)
 		return a, a.startFanout()
 	case focusFiles:
 		if hit.row < 0 || hit.row >= len(a.files) {
@@ -211,7 +213,7 @@ func (a App) mouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 		}
 		a.fileCursor = hit.row
 		a.rebuildFilesLines()
-		a.detail.scrollToFile(a.files[hit.row].Path)
+		a.detail.scrollToFile(a.files[hit.row].key)
 		return a, nil
 	default:
 		a.setFocus(focusDetail)
